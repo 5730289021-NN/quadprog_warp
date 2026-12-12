@@ -107,9 +107,36 @@ What the numbers say:
   `BatchedQP` instead.
 - Against PIQP, the active-set method wins wherever few constraints end up active (MPC-like: 2.5× faster than PIQP).
   PIQP is faster on random problems with n = 60.
-- These are single-thread numbers. On CUDA, a batch of problems runs in parallel, one problem per thread. That is the
-  use case this package is built for: many small QPs, such as one per robot or environment, solved inside a Warp
-  pipeline without copies to the host.
+- These are single-thread numbers. On CUDA, a batch of problems runs in parallel, one problem per thread (next
+  section).
+
+## Speed on CUDA
+
+The same benchmark on Linux with an RTX 5080 and an Intel Core Ultra 9 185H (powersave governor, so its CPU numbers are
+slower than the Mac's), in µs per problem. Batch rows are one launch divided by the batch size. Full tables are in
+[bench/results_linux_rtx5080.md](bench/results_linux_rtx5080.md).
+
+| Family | quadprog (1 core) | PIQP warm | CUDA, batch 1 | CUDA, batch 1024 | CUDA, batch 16384 | CUDA, batch 65536 |
+| --- | --- | --- | --- | --- | --- | --- |
+| random n 10, m 20 | 15.4 | 25.3 | 506 | 2.4 | 0.16 | 0.16 |
+| random n 30, m 60 | 85.1 | 100 | 7351 | 46.7 | 5.2 | 5.5 |
+| random n 60, m 120 | 546 | 368 | 48246 | 393 | 43.3 | 45.4 |
+| MPC-like n 64, m 144 | 98.2 | 378 | 12346 | 102 | 10.3 | 11.0 |
+| soft constraints n 28, m 44 | 59.5 | 97.3 | 5613 | 44.6 | 4.0 | 4.2 |
+
+What the numbers say:
+
+- **Throughput.** From about 16k problems up, the GPU saturates. It then solves problems 9–96× faster per problem than
+  quadprog on one core: about 100,000 MPC-sized QPs per second, or 6 million of the n = 10 ones. Against quadprog
+  spread over all 16 CPU cores (not measured; ideal scaling assumed), the GPU stays well ahead on small problems
+  (n = 10: about 6×). It roughly ties at n = 30 to 60, and loses on the MPC-like family (about 6 µs vs 10 µs). The
+  GPU wins most clearly when the QPs are already on the GPU, because the data never has to be copied to the host.
+- **One problem is slow.** A single GPU thread is 40–50× slower than a CPU core: about 12 ms for one MPC-sized QP. One
+  thread per problem only pays off with many problems. For a single robot, solve on the CPU.
+- **fp64.** Everything is double precision, and GeForce cards run fp64 at 1/64 of the fp32 rate, so a data-center GPU
+  with full-rate fp64 should do much better.
+- **Accuracy is unchanged.** Every CUDA result matches the CPU kernel's objective, and the 85 tests pass on both
+  devices.
 
 ## Layout
 
