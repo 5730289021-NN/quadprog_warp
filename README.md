@@ -1,0 +1,125 @@
+# quadprog_warp
+
+Batched dense, strictly convex quadratic programs solved by the Goldfarb–Idnani dual active-set method, written in
+[NVIDIA Warp](https://github.com/NVIDIA/warp). It runs on CPU or CUDA, one thread per problem.
+
+```
+minimize    ½ xᵀ G x + cᵀ x
+subject to  A[:meq] x  = b[:meq]
+            A[meq:] x >= b[meq:]          (G symmetric positive definite)
+```
+
+It started as a translation of [quadprog](https://github.com/quadprog/quadprog) (Turlach's Fortran, GPL-2.0), but no code
+is copied from it. The structure follows QuadProg++ (L. Di Gaspero, MIT). On top of the textbook method it adds:
+
+- **Batching.** `BatchedQP` solves thousands of problems in one kernel launch. Each problem has its own sizes, padded
+  to a common capacity. The arrays live on the device, so other Warp kernels can fill them and read the results, and on
+  CUDA a graph can capture the launch.
+- **Active-set refinement.** When the dual iterations stop, x and the multipliers get two steps of iterative refinement
+  on the final active set's KKT system, using the factors already at hand. Then any inequality whose multiplier went
+  negative is dropped, and the dual iterations resume if a constraint is still violated. This fixes the case where
+  quadprog stops early on ill-conditioned problems (see Accuracy).
+- **Exact objective.** The objective is computed from the final x, not accumulated step by step.
+- **Redundant equalities.** A consistent duplicate equality is skipped; a contradicting one is reported.
+
+## Install
+
+```bash
+pip install git+https://github.com/5730289021-NN/quadprog_warp
+```
+
+It needs Python ≥ 3.10, `warp-lang >= 1.9` and NumPy.
+
+## Use
+
+A drop-in for `quadprog.solve_qp`, with the same arguments, the same return tuple, and the same errors as `ValueError`:
+
+```python
+import numpy as np
+from quadprog_warp import solve_qp
+
+G = np.array([[4.0, 1.0], [1.0, 2.0]])
+a = np.array([1.0, 1.0])
+C = np.array([[1.0, 1.0], [1.0, 0.0], [0.0, 1.0]]).T    # constraints Cᵀ x >= b, the first meq are equalities
+b = np.array([1.0, 0.0, 0.0])
+x, f, xu, iterations, lagrangian, iact = solve_qp(G, a, C, b, meq=1)        # device="cuda:0" also works
+```
+
+Batched, with the arrays kept on the device:
+
+```python
+import quadprog_warp as qw
+
+qp = qw.BatchedQP(nbatch=4096, n=64, m=144, device="cuda:0")
+qp.set(G, c, A, b, meq)          # G (B,n,n), c (B,n), A (B,m,n), b (B,m); meq/nv/nc scalar or per problem
+qp.launch()                      # or write into qp.G / qp.c / qp.A / qp.b from your own kernels first
+x, status = qp.x.numpy(), qp.status.numpy()      # also qp.lam, qp.obj, qp.active, qp.nact, qp.iters
+```
+
+`status` is `SOLVED`, `INFEASIBLE`, `EQ_INCONSISTENT`, `NOT_POSITIVE_DEFINITE` or `MAX_ITER`.
+
+## Accuracy
+
+The test suite (`uv run pytest`, 85 tests, CPU and CUDA when available) checks the following:
+
+- Agreement with quadprog on random problems: x, the objective and the multipliers when they are unique.
+- KKT conditions.
+- Infeasible, non-positive-definite and redundant-equality cases.
+- A batch of 64 problems of mixed sizes.
+- Ill-conditioned soft-constraint problems, checked against [PIQP](https://github.com/PREDICT-EPFL/piqp)'s optimum.
+
+A stress run on the Mac, measuring how far each solver's objective is above PIQP's optimum at eps 1e-12, relative:
+
+| Problems | quadprog: worse than 1e-9 or infeasible | quadprog_warp: worse than 1e-9 or infeasible | worst gap, quadprog / quadprog_warp |
+| --- | --- | --- | --- |
+| 1000 random (n ≤ 80, m ≤ 160) | 0 | 0 | 6e-13 / 6e-13 |
+| 400 soft constraints (slacks weighted 1e7) | 32 | 0 | 1e-3 / 5e-10 |
+| 300 MPC-like (n 64, m 144) | 0 | 0 | 2e-16 / 2e-16 |
+
+On ill-conditioned problems quadprog sometimes stops with constraints still active that should have been dropped.
+The refinement step catches these.
+
+## Speed on CPU
+
+From `uv run python bench/bench.py` on an Apple-silicon Mac (macOS, Warp 1.20, quadprog 0.1.14, PIQP 0.8.1), in µs per
+problem. The numbers are means over 200 problems of each family. "Kernel" means the data is already in the solver's
+arrays. Batch 1024 is one launch divided by 1024; CPU kernels in Warp run one thread at a time, so this measures
+per-problem cost without launch overhead. Full tables are in [bench/results_mac.md](bench/results_mac.md).
+
+| Family | quadprog | quadprog_warp `solve_qp` | kernel, batch 1 | kernel, batch 1024 | PIQP cold | PIQP warm |
+| --- | --- | --- | --- | --- | --- | --- |
+| random n 10, m 20 | 6.7 | 30.3 | 8.3 | 4.2 | 18.9 | 17.0 |
+| random n 30, m 60 | 49.6 | 99.8 | 81.4 | 73.9 | 85.7 | 84.3 |
+| random n 60, m 120 | 327 | 575 | 544 | 530 | 363 | 359 |
+| MPC-like n 64, m 144 | 60.7 | 178 | 152 | 149 | 379 | 376 |
+| soft constraints n 28, m 44 | 32.4 | 86.2 | 63.5 | 55.1 | 86.7 | 85.2 |
+
+PIQP is its dense interior-point solver at default tolerances (1e-8): "cold" is setup plus solve, "warm" is update
+plus solve on a solver already set up.
+
+What the numbers say:
+
+- On one CPU core quadprog's Fortran is 1.6–2.5× faster than this kernel on mid-size problems. It does the same number
+  of iterations; each iteration costs more here because Warp's generated array code doesn't vectorize as well as
+  BLAS-style Fortran loops.
+- On small problems (n ≈ 10) the kernel, with no Python overhead, matches or beats quadprog.
+- The `solve_qp` wrapper adds about 20–25 µs of Python and copying per call. For many small problems, use
+  `BatchedQP` instead.
+- Against PIQP, the active-set method wins wherever few constraints end up active (MPC-like: 2.5× faster than PIQP).
+  PIQP is faster on random problems with n = 60.
+- These are single-thread numbers. On CUDA, a batch of problems runs in parallel, one problem per thread. That is the
+  use case this package is built for: many small QPs, such as one per robot or environment, solved inside a Warp
+  pipeline without copies to the host.
+
+## Layout
+
+- `src/quadprog_warp/_kernel.py`: the solver kernel (Cholesky, J = L⁻ᵀ kept transposed, Givens updates, the dual
+  iterations, refinement).
+- `src/quadprog_warp/__init__.py`: `BatchedQP` and `solve_qp`.
+- `tests/`: the tests and the synthetic problem generators.
+- `bench/bench.py`: the benchmark.
+
+## License
+
+MIT. quadprog (GPL-2.0) and PIQP (BSD-2-Clause) are used only as test and benchmark references, and are not
+dependencies.

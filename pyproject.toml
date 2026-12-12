@@ -1,0 +1,22 @@
+[project]
+name = "quadprog-warp"
+version = "0.1.0"
+description = "Batched dense QPs by the Goldfarb-Idnani dual active-set method (quadprog's algorithm) on NVIDIA Warp: CPU or CUDA, one thread per problem."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["warp-lang>=1.9", "numpy>=1.24"]
+
+[dependency-groups]
+dev = ["pytest>=8", "quadprog>=0.1.13", "piqp>=0.6"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/quadprog_warp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
