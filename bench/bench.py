@@ -1,13 +1,14 @@
 """Time per problem: quadprog_warp (CPU, and CUDA when available) against quadprog and PIQP (dense, CPU).
 
-    uv run python bench/bench.py [--problems 200] [--batch 1024]
+    uv run python bench/bench.py [--problems 200] [--batch 1024 [16384 ...]]
 
 Each family is a set of problems of the same sizes (so PIQP can update one solver). Timed per problem:
 
 - quadprog: ``quadprog.solve_qp`` (Turlach's Fortran through Cython), the Python call included.
 - quadprog_warp solve_qp: the quadprog-compatible call, data copies and launch included.
 - quadprog_warp kernel, batch 1: one problem per launch, the data already in the solver's arrays.
-- quadprog_warp kernel, batch B: B problems in one launch, divided by B.
+- quadprog_warp kernel, batch B: B problems in one launch, divided by B (every ``--batch`` size on CUDA, the first on
+  CPU, where kernels run one thread at a time).
 - PIQP cold: ``DenseSolver`` setup + solve; PIQP warm: update + solve on a solver set up for the family (default
   tolerances, eps_abs 1e-8).
 
@@ -65,7 +66,26 @@ def per_problem(fn, probs):
   return np.array(ts) / 1e3, xs
 
 
-def run_family(name, gen, nprob, batch, devices):
+def run_batch(rows, sols, probs, n, m, dev, tag, B):
+  """B problems (the family repeated) in one launch: best and median of 5 launches, divided by B."""
+  nprob = len(probs)
+  idx = np.arange(B) % nprob
+  qpB = qw.BatchedQP(B, n, m, dev)
+  qpB.set(np.stack([probs[i][0] for i in idx]), -np.stack([probs[i][1] for i in idx]),
+          np.stack([probs[i][2].T for i in idx]), np.stack([probs[i][3] for i in idx]),
+          np.array([probs[i][4] for i in idx]))
+  qpB.launch(); wp.synchronize_device(dev)
+  reps = []
+  for _ in range(5):
+    t0 = time.perf_counter_ns()
+    qpB.launch()
+    wp.synchronize_device(dev)
+    reps.append((time.perf_counter_ns() - t0) / B / 1e3)
+  rows.append((f"quadprog_warp {tag} kernel, batch {B}", float(np.min(reps)), float(np.median(reps))))
+  sols[f"quadprog_warp {tag} kernel, batch {B}"] = [qpB.x.numpy()[i] for i in range(nprob)]
+
+
+def run_family(name, gen, nprob, batches, devices):
   probs = [gen() for _ in range(nprob)]
   n, m = probs[0][0].shape[0], probs[0][2].shape[1]
   rows, sols = [], {}
@@ -95,22 +115,8 @@ def run_family(name, gen, nprob, batch, devices):
       ts.append(time.perf_counter_ns() - t0)
       xs.append(qp1.x.numpy()[0].copy())
     record(f"quadprog_warp {tag} kernel, batch 1", np.array(ts) / 1e3, xs)
-    # kernel, batch B (the problems repeated to fill the batch)
-    B = batch
-    idx = np.arange(B) % nprob
-    qpB = qw.BatchedQP(B, n, m, dev)
-    qpB.set(np.stack([probs[i][0] for i in idx]), -np.stack([probs[i][1] for i in idx]),
-            np.stack([probs[i][2].T for i in idx]), np.stack([probs[i][3] for i in idx]),
-            np.array([probs[i][4] for i in idx]))
-    qpB.launch(); wp.synchronize_device(dev)
-    reps = []
-    for _ in range(5):
-      t0 = time.perf_counter_ns()
-      qpB.launch()
-      wp.synchronize_device(dev)
-      reps.append((time.perf_counter_ns() - t0) / B / 1e3)
-    rows.append((f"quadprog_warp {tag} kernel, batch {B}", float(np.min(reps)), float(np.median(reps))))
-    sols[f"quadprog_warp {tag} kernel, batch {B}"] = [qpB.x.numpy()[i] for i in range(nprob)]
+    for B in (batches[:1] if dev == "cpu" else batches):  # CPU kernels run serially: one batch size is enough
+      run_batch(rows, sols, probs, n, m, dev, tag, B)
 
   # PIQP
   def piqp_cold(p):
@@ -147,7 +153,7 @@ def run_family(name, gen, nprob, batch, devices):
 def main():
   ap = argparse.ArgumentParser()
   ap.add_argument("--problems", type=int, default=200)
-  ap.add_argument("--batch", type=int, default=1024)
+  ap.add_argument("--batch", type=int, nargs="+", default=[1024])
   args = ap.parse_args()
   devices = ["cpu"] + (["cuda:0"] if wp.is_cuda_available() else [])
   cpu = platform.processor() or platform.machine()
