@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pathlib
+
 import numpy as np
 import pytest
 import quadprog
@@ -134,3 +136,30 @@ def test_ill_conditioned_slacks(device, seed):
   np.testing.assert_allclose(x, xs, atol=1e-6 * (1 + np.abs(xs).max()))
   s = C.T @ x - b
   assert np.all(s >= -1e-9 * (1 + np.abs(b)))
+
+
+SLACK_FIXTURE = pathlib.Path(__file__).parent / "data" / "slack_weighted_feasible.npz"
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_slack_weighted_feasible(device):
+  """Step-timing QPs of a walking controller (ismpc_warp, HRP-5P): n = 44, 1 equality, 103 inequalities, slack weights
+  1e7. All are feasible, but the step direction toward a constraint on a slack has |z|^2 ~ 1e-17, below the absolute
+  eps quadprog compares it with, so the constraint was read as dependent on the active ones and the problem reported
+  infeasible. quadprog has the same flaw on the last six (``quadprog_solves`` False). ``obj_piqp`` is PIQP's optimum at
+  eps 1e-12; ``A x = b`` for the first ``meq`` rows, ``A x >= b`` for the rest; ``index`` is the captured QP's index."""
+  d = np.load(SLACK_FIXTURE)
+  G, c, A, b, meq, fr = d["G"], d["c"], d["A"], d["b"], int(d["meq"]), d["obj_piqp"]
+  B, m, n = A.shape
+  qp = qw.BatchedQP(B, n, m, device)
+  x, status = qp.solve(G, c, A, b, meq=meq)
+  assert np.all(status == qw.SOLVED), dict(zip(d["index"].tolist(), status.tolist()))
+  lam = qp.lam.numpy()
+  for k in range(B):
+    f = 0.5 * x[k] @ G[k] @ x[k] + c[k] @ x[k]
+    assert abs(f - fr[k]) <= 1e-9 * max(1.0, abs(fr[k])), (d["index"][k], f, fr[k])
+    s = A[k] @ x[k] - b[k]
+    assert np.all(np.abs(s[:meq]) <= 1e-9 * (1 + np.abs(b[k, :meq])))
+    assert np.all(s[meq:] >= -1e-9 * (1 + np.abs(b[k, meq:])))
+    assert np.all(lam[k, meq:] >= 0)
+    np.testing.assert_allclose(G[k] @ x[k] + c[k], A[k].T @ lam[k], atol=1e-14 * np.abs(G[k]).max())
