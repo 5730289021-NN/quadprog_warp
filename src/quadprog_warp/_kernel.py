@@ -112,6 +112,28 @@ def _compute_dzr(A: A3, J: A3, R: A3, d: A2, z: A2, r: A2, w: int, p: int, n: in
 
 
 @wp.func
+def _dependent(d2: F64, dn: F64, r_norm: F64) -> bool:
+  """Whether a constraint is linearly dependent on the active ones: the part of L^-1 a outside their span (norm d2)
+  is rounding noise next to L^-1 a itself (norm dn) or to R. Both comparisons are relative, so scaling G (a slack
+  weighted 1e7 shrinks the step direction by 1e-7) does not change the verdict. (QuadProg++ compares with eps * |R|
+  only, which a repeated constraint can pass; quadprog tests |z|^2 against an absolute eps, which reads a constraint
+  on a heavily weighted variable as dependent.)"""
+  return d2 <= F64(_EPS) * r_norm or d2 <= F64(100.0 * _EPS) * dn
+
+
+@wp.func
+def _step_dependent(d: A2, w: int, n: int, q: int, r_norm: F64) -> bool:
+  """_dependent for d = J' a before _add_constraint rotates it: the norm of d[q:] is the norm |d[q]| will have."""
+  d2 = F64(0.0)
+  d1 = F64(0.0)
+  for j in range(q):
+    d1 += d[w, j] * d[w, j]
+  for j in range(q, n):
+    d2 += d[w, j] * d[w, j]
+  return _dependent(wp.sqrt(d2), wp.sqrt(d1 + d2), r_norm)
+
+
+@wp.func
 def _add_constraint(J: A3, R: A3, d: A2, w: int, n: int, q: int, r_norm: F64) -> F64:
   """Rotate d[q+1:] into d[q] (the same rotations on J's columns) and append d[:q+1] to R as column q. Returns the
   new norm estimate of R, or a negative number when the constraint is linearly dependent on the active ones."""
@@ -142,9 +164,7 @@ def _add_constraint(J: A3, R: A3, d: A2, w: int, n: int, q: int, r_norm: F64) ->
     R[w, i, q] = d[w, i]
     dnorm += d[w, i] * d[w, i]
   dq = wp.abs(d[w, q])
-  # linearly dependent: the part of L^-1 a_p outside the active constraints' span is rounding noise (QuadProg++
-  # compares with eps * |R| only, which a repeated constraint can pass)
-  if dq <= F64(_EPS) * r_norm or dq <= F64(100.0 * _EPS) * wp.sqrt(dnorm):
+  if _dependent(dq, wp.sqrt(dnorm), r_norm):
     return F64(-1.0)
   return wp.max(r_norm, dq)
 
@@ -325,13 +345,11 @@ def solve_kernel(
   for p in range(me):
     _compute_dzr(A, J, R, d, z, r, w, p, n, q)
     zn = F64(0.0)
-    zz = F64(0.0)
     for i in range(n):
       zn += z[w, i] * A[w, p, i]
-      zz += z[w, i] * z[w, i]
     viol = b[w, p] - _dot_row(A, w, p, x, n)
     t2 = F64(0.0)
-    if wp.abs(zz) > F64(_EPS):
+    if not _step_dependent(d, w, n, q, r_norm):
       t2 = viol / zn
     for i in range(n):
       x[w, i] = x[w, i] + t2 * z[w, i]
@@ -381,13 +399,11 @@ def solve_kernel(
               t1 = ratio
               l = k
         zn = F64(0.0)
-        zz = F64(0.0)
         for i in range(n):
           zn += z[w, i] * A[w, p, i]
-          zz += z[w, i] * z[w, i]
-        # full step: the step making constraint p active
+        # full step: the step making constraint p active (none when p depends on the active constraints: z = 0)
         t2 = F64(_INF)
-        if wp.abs(zz) > F64(_EPS):
+        if not _step_dependent(d, w, n, q, r_norm):
           t2 = -sp / zn
         t = wp.min(t1, t2)
         if t >= F64(_INF):

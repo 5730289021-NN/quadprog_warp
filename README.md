@@ -20,6 +20,10 @@ is copied from it. The structure follows QuadProg++ (L. Di Gaspero, MIT). On top
   negative is dropped, and the dual iterations resume if a constraint is still violated. This fixes the case where
   quadprog stops early on ill-conditioned problems (see Accuracy).
 - **Exact objective.** The objective is computed from the final x, not accumulated step by step.
+- **Scale-invariant dependence test.** A new constraint counts as linearly dependent on the active ones only when its
+  part outside their span is rounding noise relative to the constraint itself. quadprog compares the squared step
+  direction with an absolute eps, so on a variable weighted 1e7 (|z|² ~ 1e-17) it finds no step and reports a feasible
+  problem infeasible.
 - **Redundant equalities.** A consistent duplicate equality is skipped; a contradicting one is reported.
 
 ## Install
@@ -60,13 +64,15 @@ x, status = qp.x.numpy(), qp.status.numpy()      # also qp.lam, qp.obj, qp.activ
 
 ## Accuracy
 
-The test suite (`uv run pytest`, 85 tests, CPU and CUDA when available) checks the following:
+The test suite (`uv run pytest`, 86 tests, CPU and CUDA when available) checks the following:
 
 - Agreement with quadprog on random problems: x, the objective and the multipliers when they are unique.
 - KKT conditions.
 - Infeasible, non-positive-definite and redundant-equality cases.
 - A batch of 64 problems of mixed sizes.
 - Ill-conditioned soft-constraint problems, checked against [PIQP](https://github.com/PREDICT-EPFL/piqp)'s optimum.
+- Nine feasible step-timing QPs from a walking controller (slacks weighted 1e7, `tests/data/`) that quadprog_warp
+  used to report infeasible (quadprog does too on six of them), checked against PIQP's optimum.
 
 A stress run on the Mac, measuring how far each solver's objective is above PIQP's optimum at eps 1e-12, relative:
 
@@ -135,7 +141,7 @@ What the numbers say:
   thread per problem only pays off with many problems. For a single robot, solve on the CPU.
 - **fp64.** Everything is double precision, and GeForce cards run fp64 at 1/64 of the fp32 rate, so a data-center GPU
   with full-rate fp64 should do much better.
-- **Accuracy is unchanged.** Every CUDA result matches the CPU kernel's objective, and the 85 tests pass on both
+- **Accuracy is unchanged.** Every CUDA result matches the CPU kernel's objective, and the 86 tests pass on both
   devices.
 
 ## Layout
