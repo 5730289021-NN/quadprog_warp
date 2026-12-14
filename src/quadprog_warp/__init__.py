@@ -1,5 +1,5 @@
 """quadprog_warp: batched dense strictly convex QPs by the Goldfarb-Idnani dual active-set method, on Warp (CPU or
-CUDA), one thread per problem.
+CUDA), one thread per problem (spread over every SM: see ``BatchedQP``'s ``block_dim``).
 
 - :class:`BatchedQP`: many problems of up to ``n`` variables and ``m`` constraints, each with its own sizes, solved by
   one kernel launch; its arrays live on the device, so other kernels can fill them and read the results (and a CUDA
@@ -23,6 +23,18 @@ STATUS_NAMES = {SOLVED: "solved", INFEASIBLE: "infeasible", EQ_INCONSISTENT: "in
                 NOT_POSITIVE_DEFINITE: "G is not positive definite", MAX_ITER: "maximum iterations reached"}
 
 
+def default_block_dim(nbatch: int, device) -> int:
+  """The largest power of two up to 256 giving at least two blocks per SM (one thread per problem is latency bound:
+  a block's problems share one SM's float64 units and L1, so a small batch should be spread over every SM)."""
+  sms = getattr(device, "sm_count", 0) if device.is_cuda else 0
+  if not sms:
+    return 256
+  bd = 256
+  while bd > 1 and -(-nbatch // bd) < 2 * sms:
+    bd //= 2
+  return bd
+
+
 class BatchedQP:
   """``nbatch`` problems  min 1/2 x'Gx + c'x  s.t.  A[:meq] x = b[:meq],  A[meq:m] x >= b[meq:m]  with up to ``n``
   variables and ``m`` constraints each.
@@ -32,11 +44,17 @@ class BatchedQP:
   Outputs: ``x``, ``xu`` (the unconstrained minimum), ``lam`` (the multipliers, zero for inactive constraints), ``obj``,
   ``status`` (``SOLVED`` ...), ``iters`` (nbatch, 2: iterations counted as quadprog does, constraints dropped),
   ``active`` (nbatch, n: the active constraints' indices in the order they became active, -1 after ``nact``).
+
+  ``block_dim``: CUDA threads per block (problems per block). By default, the largest power of two up to 256 that
+  still gives every SM about two blocks: a small batch spread over all SMs instead of a few (256 problems in one
+  256-thread block run on one SM; one problem per block is 4x faster on an RTX 5080), a large one in full warps.
   """
 
-  def __init__(self, nbatch: int, n: int, m: int, device: Any = None, tol: float = 1e-12, max_iter: int | None = None):
+  def __init__(self, nbatch: int, n: int, m: int, device: Any = None, tol: float = 1e-12, max_iter: int | None = None,
+               block_dim: int | None = None):
     self.device = wp.get_device(device)
     self.nbatch, self.n, self.m = nbatch, n, m
+    self.block_dim = block_dim if block_dim is not None else default_block_dim(nbatch, self.device)
     self.tol = tol
     self.max_iter = max_iter if max_iter is not None else max(50, 10 * (n + m))
     z = lambda *s, dt=wp.float64: wp.zeros(s, dtype=dt, device=self.device)  # noqa: E731
@@ -90,7 +108,7 @@ class BatchedQP:
         inputs=[self.G, self.c, self.A, self.b, self.nv, self.nc, self.ne, wp.float64(self.tol), self.max_iter,
                 self._J, self._R, self._d, self._z, self._r, self._t, self._u, self._act, self._isact],
         outputs=[self.x, self.xu, self.lam, self.obj, self.status, self.iters, self.nact],
-        device=self.device, record_cmd=True)
+        device=self.device, block_dim=self.block_dim, record_cmd=True)
     self._cmd.launch()
 
   def solve(self, G, c, A=None, b=None, meq=0, nv=None, nc=None):

@@ -139,6 +139,11 @@ What the numbers say:
   GPU wins most clearly when the QPs are already on the GPU, because the data never has to be copied to the host.
 - **One problem is slow.** A single GPU thread is 40–50× slower than a CPU core: about 12 ms for one MPC-sized QP. One
   thread per problem only pays off with many problems. For a single robot, solve on the CPU.
+- **Small batches use every SM.** One thread per problem is latency bound, and a block's problems share one SM. So
+  `BatchedQP` picks the block size (`block_dim`) to give every SM about two blocks: one problem per block up to a few
+  hundred problems, full warps from tens of thousands. On the RTX 5080, 256 mixed MPC-like problems went from 104 ms
+  (256-thread blocks, all on one SM) to 25 ms; 1024 from 104 to 33 ms; 4096 from 107 to 56 ms; 16384 unchanged. The
+  results are bit-identical.
 - **fp64.** Everything is double precision, and GeForce cards run fp64 at 1/64 of the fp32 rate, so a data-center GPU
   with full-rate fp64 should do much better.
 - **Accuracy is unchanged.** Every CUDA result matches the CPU kernel's objective, and the 86 tests pass on both
